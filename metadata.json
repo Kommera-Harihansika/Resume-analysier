@@ -1,0 +1,6 @@
+{
+  "name": "CareerCompass AI",
+  "description": "Smart Resume Analyzer & Career Recommendation System with AI-powered resume evaluation, job description matching, skill gap analysis, personalized learning roadmaps, and interview preparation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
