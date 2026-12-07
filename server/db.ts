@@ -147,6 +147,13 @@ db.exec(`
   );
 `);
 
+const resumeAnalysisCols = db
+  .prepare('PRAGMA table_info(resume_analyses)')
+  .all() as Array<{ name: string }>;
+if (!resumeAnalysisCols.some((c) => c.name === 'unified_json')) {
+  db.exec('ALTER TABLE resume_analyses ADD COLUMN unified_json TEXT');
+}
+
 export function logActivity(userId: string, action: string, detail: string) {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();

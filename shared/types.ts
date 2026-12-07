@@ -37,6 +37,7 @@ export interface ResumeEducationItem {
   fieldOfStudy: string;
   startDate: string;
   endDate: string;
+  graduationYear?: string;
   gpaOrScore: string;
 }
 
@@ -97,6 +98,25 @@ export interface ResumeEvaluation {
   analysisMeta?: AnalysisMeta;
 }
 
+export interface CategorizedSkills {
+  programmingLanguages: string[];
+  frameworks: string[];
+  databases: string[];
+  cloudTechnologies: string[];
+  aiMlTechnologies: string[];
+  developmentTools: string[];
+}
+
+export interface ResumeSkillGapSummary {
+  targetRole: string;
+  readinessScore: number;
+  existingSkills: SkillGapItem[];
+  improvingSkills: SkillGapItem[];
+  missingSkills: SkillGapItem[];
+  learningPriorities: string[];
+  nextSteps: string[];
+}
+
 export interface ResumeRecord {
   id: string;
   fileName: string;
@@ -107,6 +127,17 @@ export interface ResumeRecord {
   evaluation: ResumeEvaluation;
   analysisMeta?: AnalysisMeta;
   updatedAt: string;
+  analysisMode?: 'gemini' | 'rule_based';
+  analysisStatus?: 'success';
+  resumeScore?: number;
+  extractedInformation?: ExtractedResumeData;
+  skills?: string[];
+  categorizedSkills?: CategorizedSkills;
+  strengths?: string[];
+  weaknesses?: string[];
+  improvements?: string[];
+  careerRecommendations?: CareerRoleRecommendation[];
+  skillGaps?: ResumeSkillGapSummary;
 }
 
 export interface JobMatchResult {

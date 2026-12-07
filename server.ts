@@ -9,10 +9,14 @@ import { PDFParse } from 'pdf-parse';
 import { createServer as createViteServer } from 'vite';
 import type {
   AnalysisMeta,
+  CareerRoleRecommendation,
+  CategorizedSkills,
   ExtractedResumeData,
   JobMatchResult,
   LearningRoadmap,
   ResumeEvaluation,
+  ResumeRecord,
+  ResumeSkillGapSummary,
   SkillGapAnalysis,
   UserProfile,
 } from './shared/types.ts';
@@ -33,11 +37,14 @@ import {
   generateCareerRecommendationsWithGemini,
   generateInterviewQuestionsWithGemini,
   generateLearningRoadmapWithGemini,
+  isGeminiConfigured,
   matchJobDescriptionWithGemini,
 } from './server/gemini.ts';
 import { discoverJobs } from './server/jobsProvider.ts';
 import {
   analyzeSkillGapRuleBased,
+  buildResumeSkillGapSummary,
+  categorizeTechnicalSkills,
   chatWithCareerMentorRuleBased,
   evaluateInterviewAnswerRuleBased,
   evaluateResumeRuleBased,
@@ -117,6 +124,63 @@ function safeParseArray(val: string | undefined): string[] {
 
 function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+interface StoredUnifiedExtras {
+  categorizedSkills: CategorizedSkills;
+  careerRecommendations: CareerRoleRecommendation[];
+  skillGaps: ResumeSkillGapSummary;
+}
+
+function buildUnifiedResumeRecord(params: {
+  id: string;
+  fileName: string;
+  fileType: string;
+  fileSize: number;
+  createdAt: string;
+  updatedAt: string;
+  extracted: ExtractedResumeData;
+  evaluation: ResumeEvaluation;
+  analysisMeta: AnalysisMeta;
+  extras: StoredUnifiedExtras;
+}): ResumeRecord {
+  const {
+    id,
+    fileName,
+    fileType,
+    fileSize,
+    createdAt,
+    updatedAt,
+    extracted,
+    evaluation,
+    analysisMeta,
+    extras,
+  } = params;
+  const analysisMode: 'gemini' | 'rule_based' =
+    analysisMeta.engine === 'gemini-ai' ? 'gemini' : 'rule_based';
+
+  return {
+    id,
+    fileName,
+    fileType,
+    fileSize,
+    createdAt,
+    extracted,
+    evaluation,
+    analysisMeta,
+    updatedAt,
+    analysisMode,
+    analysisStatus: 'success',
+    resumeScore: evaluation.overallScore,
+    extractedInformation: extracted,
+    skills: extracted.technicalSkills,
+    categorizedSkills: extras.categorizedSkills,
+    strengths: evaluation.strengths,
+    weaknesses: evaluation.weaknesses,
+    improvements: evaluation.suggestions,
+    careerRecommendations: extras.careerRecommendations,
+    skillGaps: extras.skillGaps,
+  };
 }
 
 // ============================================================================
@@ -424,27 +488,61 @@ app.get('/api/resumes', requireAuth, (req, res) => {
   const rows = db
     .prepare(
       `SELECT r.id, r.file_name, r.file_type, r.file_size, r.created_at,
-              ra.extracted_json, ra.evaluation_json, ra.updated_at
+              ra.extracted_json, ra.evaluation_json, ra.unified_json, ra.updated_at
        FROM resumes r
        JOIN resume_analyses ra ON ra.resume_id = r.id
        WHERE r.user_id = ?
        ORDER BY r.created_at DESC`
     )
-    .all(req.user!.id) as Array<Record<string, string | number>>;
+    .all(req.user!.id) as Array<Record<string, string | number | null>>;
+
+  const profile = getUserProfile(req.user!.id);
 
   const resumes = rows.map((r) => {
+    const extracted = JSON.parse(String(r.extracted_json)) as ExtractedResumeData;
     const evaluation = JSON.parse(String(r.evaluation_json)) as ResumeEvaluation;
-    return {
+    const analysisMeta: AnalysisMeta = evaluation.analysisMeta || {
+      engine: 'rule-based-fallback',
+      engineLabel: 'Rule-Based Local Analysis (Gemini AI Unavailable)',
+    };
+
+    let extras: StoredUnifiedExtras | null = null;
+    if (r.unified_json) {
+      try {
+        extras = JSON.parse(String(r.unified_json)) as StoredUnifiedExtras;
+      } catch {
+        extras = null;
+      }
+    }
+
+    if (!extras) {
+      const targetRole = profile?.targetRole || 'Full Stack Developer';
+      const careerRecommendations = recommendCareersRuleBased(profile, extracted, targetRole);
+      extras = {
+        categorizedSkills: categorizeTechnicalSkills(extracted.technicalSkills || []),
+        careerRecommendations,
+        skillGaps: buildResumeSkillGapSummary(
+          profile,
+          extracted,
+          targetRole,
+          undefined,
+          careerRecommendations
+        ),
+      };
+    }
+
+    return buildUnifiedResumeRecord({
       id: String(r.id),
       fileName: String(r.file_name),
       fileType: String(r.file_type),
       fileSize: Number(r.file_size),
       createdAt: String(r.created_at),
-      extracted: JSON.parse(String(r.extracted_json)),
-      evaluation,
-      analysisMeta: evaluation.analysisMeta,
       updatedAt: String(r.updated_at),
-    };
+      extracted,
+      evaluation,
+      analysisMeta,
+      extras,
+    });
   });
 
   res.json({ resumes });
@@ -461,7 +559,7 @@ app.post(
           res.status(413).json({ error: 'File size exceeds the 5 MB limit.' });
           return;
         }
-        res.status(400).json({ error: err.message || 'Invalid file upload.' });
+        res.status(400).json({ error: 'Invalid file upload. Please select a valid PDF or DOCX resume under 5 MB.' });
         return;
       }
       next();
@@ -475,16 +573,24 @@ app.post(
         return;
       }
 
-      const ext = path.extname(file.originalname).toLowerCase();
-      if (ext !== '.pdf' && ext !== '.docx') {
-        res.status(400).json({ error: 'Only .pdf and .docx files are supported.' });
+      if (file.buffer.length === 0) {
+        res.status(400).json({ error: 'The uploaded file is empty (0 bytes). Please upload a valid PDF or DOCX resume.' });
         return;
       }
 
-      // Magic-byte verification
+      const ext = path.extname(file.originalname).toLowerCase();
+      if (ext !== '.pdf' && ext !== '.docx') {
+        res.status(400).json({ error: 'Unsupported file type. Only .pdf and .docx resumes are supported.' });
+        return;
+      }
+
+      // Magic-byte verification against actual file content
       const header = file.buffer.subarray(0, 4);
       const isPdfMagic = header.toString('utf8') === '%PDF';
-      const isZipMagic = header[0] === 0x50 && header[1] === 0x4b;
+      const isZipMagic =
+        header[0] === 0x50 &&
+        header[1] === 0x4b &&
+        ((header[2] === 0x03 && header[3] === 0x04) || (header[2] === 0x05 && header[3] === 0x06));
 
       if (ext === '.pdf' && !isPdfMagic) {
         res.status(400).json({ error: 'Uploaded file does not appear to be a valid PDF document.' });
@@ -499,33 +605,67 @@ app.post(
       let pdfBase64: string | undefined;
 
       if (ext === '.pdf') {
+        let parser: PDFParse | null = null;
         try {
-          const parser = new PDFParse({ data: file.buffer });
+          parser = new PDFParse({ data: file.buffer });
           const textResult = await parser.getText();
-          rawText = typeof textResult === 'string' ? textResult : textResult?.text || '';
-          await parser.destroy();
-        } catch (pdfErr) {
-          console.warn('pdf-parse fallback to Gemini multimodal PDF:', pdfErr);
+          rawText = Array.isArray(textResult?.pages)
+            ? textResult.pages.map((p: { text?: string }) => p.text || '').join('\n')
+            : typeof textResult === 'string'
+              ? textResult
+              : (textResult?.text || '').replace(/--\s*\d+\s+of\s+\d+\s*--/g, '');
+        } catch {
+          res.status(400).json({
+            error:
+              'Unable to read this PDF file. It appears to be corrupted or password-protected. Please upload a valid, unprotected PDF or DOCX resume.',
+          });
+          return;
+        } finally {
+          if (parser) {
+            await parser.destroy().catch(() => undefined);
+          }
         }
-        // Pass PDF to Gemini directly as multimodal document if text is sparse or small enough (<3.5MB)
+
         if (file.buffer.length <= 3.5 * 1024 * 1024) {
           pdfBase64 = file.buffer.toString('base64');
         }
+
+        if (rawText.replace(/\s+/g, '').length < 10 && (!isGeminiConfigured() || !pdfBase64)) {
+          res.status(422).json({
+            error:
+              'No selectable text was found in this PDF (it may be an empty document or a scanned image-only PDF without OCR). Please upload a text-based PDF or DOCX resume.',
+          });
+          return;
+        }
       } else {
-        const docResult = await mammoth.extractRawText({ buffer: file.buffer });
-        rawText = docResult.value || '';
+        try {
+          const docResult = await mammoth.extractRawText({ buffer: file.buffer });
+          rawText = docResult.value || '';
+        } catch {
+          res.status(400).json({
+            error:
+              'Unable to read this DOCX file. It appears to be corrupted or not a valid Word (.docx) document.',
+          });
+          return;
+        }
+
+        if (rawText.replace(/\s+/g, '').length < 10) {
+          res.status(400).json({
+            error:
+              'This DOCX document appears to be empty (no readable text found). Please upload a resume containing text.',
+          });
+          return;
+        }
       }
 
-      if (!rawText.trim() && !pdfBase64) {
-        res.status(400).json({
-          error: 'Could not extract readable text from this file. Please ensure it is not password-protected or corrupted.',
-        });
-        return;
-      }
+      const profile = getUserProfile(req.user!.id);
+      const targetRole = profile?.targetRole || 'Full Stack Developer';
 
       let extracted: ExtractedResumeData;
       let evaluation: ResumeEvaluation;
       let analysisMeta: AnalysisMeta;
+      let careerRecommendations: CareerRoleRecommendation[];
+      let skillGapRaw: Omit<SkillGapAnalysis, 'updatedAt'>;
 
       try {
         const geminiRes = await analyzeResumeWithGemini(rawText, pdfBase64);
@@ -535,13 +675,29 @@ app.post(
           engine: 'gemini-ai',
           engineLabel: 'Gemini AI Analysis',
         };
-      } catch (aiErr) {
-        const { friendlyMessage } = classifyGeminiError(aiErr);
-        console.warn('Gemini resume analysis unavailable, using rule-based fallback:', friendlyMessage);
 
-        if (!rawText.trim()) {
+        const [careerSettled, gapSettled] = await Promise.allSettled([
+          generateCareerRecommendationsWithGemini(profile, extracted, targetRole),
+          analyzeSkillGapWithGemini(profile, extracted, targetRole),
+        ]);
+
+        careerRecommendations =
+          careerSettled.status === 'fulfilled' && Array.isArray(careerSettled.value) && careerSettled.value.length > 0
+            ? careerSettled.value
+            : recommendCareersRuleBased(profile, extracted, targetRole);
+
+        skillGapRaw =
+          gapSettled.status === 'fulfilled'
+            ? gapSettled.value
+            : analyzeSkillGapRuleBased(profile, extracted, targetRole);
+      } catch (aiErr) {
+        const { code, friendlyMessage } = classifyGeminiError(aiErr);
+        console.warn(`[GeminiFallback] ${code}: ${friendlyMessage}`);
+
+        if (rawText.replace(/\s+/g, '').length < 10) {
           res.status(422).json({
-            error: `${friendlyMessage} Additionally, no selectable text could be extracted locally from this PDF (it may be an image-only scan). Please upload a text-based PDF or DOCX resume.`,
+            error:
+              'No selectable text could be extracted locally from this PDF (it may be an empty document or a scanned image-only PDF without OCR), and AI document vision is currently unavailable. Please upload a text-based PDF or DOCX resume.',
           });
           return;
         }
@@ -551,7 +707,23 @@ app.post(
         extracted = localEvaluated.extracted;
         evaluation = localEvaluated.evaluation;
         analysisMeta = localEvaluated.analysisMeta;
+        careerRecommendations = recommendCareersRuleBased(profile, extracted, targetRole);
+        skillGapRaw = analyzeSkillGapRuleBased(profile, extracted, targetRole, friendlyMessage);
       }
+
+      const categorizedSkills = categorizeTechnicalSkills(extracted.technicalSkills);
+      const skillGaps = buildResumeSkillGapSummary(
+        profile,
+        extracted,
+        targetRole,
+        skillGapRaw,
+        careerRecommendations
+      );
+      const extras: StoredUnifiedExtras = {
+        categorizedSkills,
+        careerRecommendations,
+        skillGaps,
+      };
 
       const resumeId = crypto.randomUUID();
       const analysisId = crypto.randomUUID();
@@ -563,8 +735,16 @@ app.post(
       ).run(resumeId, req.user!.id, cleanName, ext.slice(1).toUpperCase(), file.size, rawText.slice(0, 50000), now);
 
       db.prepare(
-        'INSERT INTO resume_analyses (id, user_id, resume_id, extracted_json, evaluation_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
-      ).run(analysisId, req.user!.id, resumeId, JSON.stringify(extracted), JSON.stringify(evaluation), now);
+        'INSERT INTO resume_analyses (id, user_id, resume_id, extracted_json, evaluation_json, unified_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      ).run(
+        analysisId,
+        req.user!.id,
+        resumeId,
+        JSON.stringify(extracted),
+        JSON.stringify(evaluation),
+        JSON.stringify(extras),
+        now
+      );
 
       logActivity(
         req.user!.id,
@@ -572,23 +752,23 @@ app.post(
         `Analyzed ${cleanName} (Score: ${evaluation.overallScore}/100)`
       );
 
-      res.status(201).json({
-        resume: {
-          id: resumeId,
-          fileName: cleanName,
-          fileType: ext.slice(1).toUpperCase(),
-          fileSize: file.size,
-          createdAt: now,
-          extracted,
-          evaluation,
-          analysisMeta,
-          updatedAt: now,
-        },
+      const unifiedRecord = buildUnifiedResumeRecord({
+        id: resumeId,
+        fileName: cleanName,
+        fileType: ext.slice(1).toUpperCase(),
+        fileSize: file.size,
+        createdAt: now,
+        updatedAt: now,
+        extracted,
+        evaluation,
+        analysisMeta,
+        extras,
       });
+
+      res.status(201).json({ resume: unifiedRecord });
     } catch (err) {
-      console.error('Resume upload/analyze error:', err);
-      const msg = err instanceof Error ? err.message : 'Resume analysis failed.';
-      res.status(500).json({ error: msg });
+      console.error('Resume upload/analyze error:', err instanceof Error ? err.message : 'Unknown error');
+      res.status(500).json({ error: 'An unexpected error occurred while processing your resume. Please try again.' });
     }
   }
 );
@@ -602,21 +782,45 @@ app.put('/api/resumes/:id/extracted', requireAuth, (req, res) => {
   }
 
   const existing = db
-    .prepare('SELECT id FROM resume_analyses WHERE resume_id = ? AND user_id = ?')
-    .get(resumeId, req.user!.id);
+    .prepare('SELECT id, evaluation_json FROM resume_analyses WHERE resume_id = ? AND user_id = ?')
+    .get(resumeId, req.user!.id) as { id: string; evaluation_json: string } | undefined;
 
   if (!existing) {
     res.status(404).json({ error: 'Resume analysis record not found.' });
     return;
   }
 
+  const profile = getUserProfile(req.user!.id);
+  const targetRole = profile?.targetRole || 'Full Stack Developer';
+  const evaluation = JSON.parse(existing.evaluation_json) as ResumeEvaluation;
+  const careerRecommendations = recommendCareersRuleBased(profile, extracted, targetRole);
+  const skillGaps = buildResumeSkillGapSummary(
+    profile,
+    extracted,
+    targetRole,
+    undefined,
+    careerRecommendations
+  );
+  const extras: StoredUnifiedExtras = {
+    categorizedSkills: categorizeTechnicalSkills(extracted.technicalSkills || []),
+    careerRecommendations,
+    skillGaps,
+  };
+
   const now = new Date().toISOString();
   db.prepare(
-    'UPDATE resume_analyses SET extracted_json = ?, updated_at = ? WHERE resume_id = ? AND user_id = ?'
-  ).run(JSON.stringify(extracted), now, resumeId, req.user!.id);
+    'UPDATE resume_analyses SET extracted_json = ?, unified_json = ?, updated_at = ? WHERE resume_id = ? AND user_id = ?'
+  ).run(JSON.stringify(extracted), JSON.stringify(extras), now, resumeId, req.user!.id);
 
   logActivity(req.user!.id, 'Resume Edited', 'Updated extracted resume fields');
-  res.json({ updatedAt: now, extracted });
+  res.json({
+    updatedAt: now,
+    extracted,
+    skills: extracted.technicalSkills || [],
+    categorizedSkills: extras.categorizedSkills,
+    careerRecommendations: extras.careerRecommendations,
+    skillGaps: extras.skillGaps,
+  });
 });
 
 app.delete('/api/resumes/:id', requireAuth, (req, res) => {
@@ -742,8 +946,8 @@ app.post('/api/jd-match', requireAuth, aiRateLimiter, async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('JD match error:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : 'JD matching failed.' });
+    console.error('JD match error:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({ error: 'Job description matching failed. Please try again.' });
   }
 });
 
@@ -826,8 +1030,8 @@ app.post('/api/careers/generate', requireAuth, aiRateLimiter, async (req, res) =
     logActivity(req.user!.id, 'Career Paths Generated', `Generated ${recommendations.length} career recommendations`);
     res.json({ targetRole: effectiveTarget, recommendations, analysisMeta, updatedAt: now });
   } catch (err) {
-    console.error('Career recommendations error:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate career recommendations.' });
+    console.error('Career recommendations error:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({ error: 'Failed to generate career recommendations. Please try again.' });
   }
 });
 
@@ -917,8 +1121,8 @@ app.post('/api/skill-gap/analyze', requireAuth, aiRateLimiter, async (req, res) 
     logActivity(req.user!.id, 'Skill Gap Analyzed', `Evaluated skill readiness for ${targetRole}`);
     res.json({ assessment: { ...analysis, updatedAt: now } });
   } catch (err) {
-    console.error('Skill gap error:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Skill gap analysis failed.' });
+    console.error('Skill gap error:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({ error: 'Skill gap analysis failed. Please try again.' });
   }
 });
 
@@ -991,8 +1195,8 @@ app.post('/api/roadmap/generate', requireAuth, aiRateLimiter, async (req, res) =
       },
     });
   } catch (err) {
-    console.error('Roadmap error:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate learning roadmap.' });
+    console.error('Roadmap error:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({ error: 'Failed to generate learning roadmap. Please try again.' });
   }
 });
 
@@ -1221,8 +1425,8 @@ app.post('/api/interviews/generate', requireAuth, aiRateLimiter, async (req, res
       },
     });
   } catch (err) {
-    console.error('Interview generate error:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate interview questions.' });
+    console.error('Interview generate error:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({ error: 'Failed to generate interview questions. Please try again.' });
   }
 });
 
@@ -1309,8 +1513,8 @@ app.post('/api/interviews/:sessionId/evaluate', requireAuth, aiRateLimiter, asyn
       },
     });
   } catch (err) {
-    console.error('Interview evaluate error:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Answer evaluation failed.' });
+    console.error('Interview evaluate error:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({ error: 'Answer evaluation failed. Please try again.' });
   }
 });
 
@@ -1425,8 +1629,8 @@ app.post('/api/chat', requireAuth, aiRateLimiter, async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('Chat error:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Career Mentor failed to respond.' });
+    console.error('Chat error:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({ error: 'Career Mentor failed to respond. Please try again.' });
   }
 });
 

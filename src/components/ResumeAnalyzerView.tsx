@@ -19,8 +19,14 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import type { ExtractedResumeData, ResumeRecord } from '../../shared/types';
-import { apiRequest } from '../lib/api';
+import type {
+  CareerRoleRecommendation,
+  CategorizedSkills,
+  ExtractedResumeData,
+  ResumeRecord,
+  ResumeSkillGapSummary,
+} from '../../shared/types';
+import { apiRequest, uploadFormDataWithProgress } from '../lib/api';
 import { AnalysisModeNotice } from './AnalysisModeNotice';
 
 export function ResumeAnalyzerView() {
@@ -29,6 +35,8 @@ export function ResumeAnalyzerView() {
   const [draftExtracted, setDraftExtracted] = useState<ExtractedResumeData | null>(null);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [uploadStage, setUploadStage] = useState<string>('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -84,22 +92,32 @@ export function ResumeAnalyzerView() {
     }
 
     setUploading(true);
+    setUploadProgress(5);
+    setUploadStage('Uploading resume file...');
     setError(null);
     setSuccessMsg(null);
 
     try {
       const formData = new FormData();
       formData.append('resume', file);
-      const res = await apiRequest<{ resume: ResumeRecord }>('/api/resumes/upload', {
-        method: 'POST',
-        body: formData,
-      });
+      const res = await uploadFormDataWithProgress<{ resume: ResumeRecord }>(
+        '/api/resumes/upload',
+        formData,
+        (pct) => {
+          setUploadProgress(pct);
+          if (pct >= 100) {
+            setUploadStage('Extracting text and running resume analysis...');
+          } else {
+            setUploadStage(`Uploading "${file.name}" (${pct}%)...`);
+          }
+        }
+      );
       setResumes((prev) => [res.resume, ...prev]);
       setSelectedId(res.resume.id);
       setDraftExtracted(structuredClone(res.resume.extracted));
       if (res.resume.analysisMeta?.engine === 'rule-based-fallback') {
         setSuccessMsg(
-          `Extracted and scored "${res.resume.fileName}" locally using rule-based analysis (Gemini AI unavailable).`
+          `Uploaded "${res.resume.fileName}". Your resume was analyzed using our rule-based engine because AI analysis is temporarily unavailable.`
         );
       } else {
         setSuccessMsg(`Analyzed "${res.resume.fileName}" with Gemini AI successfully.`);
@@ -108,6 +126,8 @@ export function ResumeAnalyzerView() {
       setError(err instanceof Error ? err.message : 'Resume analysis failed.');
     } finally {
       setUploading(false);
+      setUploadProgress(0);
+      setUploadStage('');
     }
   }
 
@@ -117,21 +137,34 @@ export function ResumeAnalyzerView() {
     setError(null);
     setSuccessMsg(null);
     try {
-      const res = await apiRequest<{ updatedAt: string; extracted: ExtractedResumeData }>(
-        `/api/resumes/${activeResume.id}/extracted`,
-        {
-          method: 'PUT',
-          body: JSON.stringify({ extracted: draftExtracted }),
-        }
-      );
+      const res = await apiRequest<{
+        updatedAt: string;
+        extracted: ExtractedResumeData;
+        skills?: string[];
+        categorizedSkills?: CategorizedSkills;
+        careerRecommendations?: CareerRoleRecommendation[];
+        skillGaps?: ResumeSkillGapSummary;
+      }>(`/api/resumes/${activeResume.id}/extracted`, {
+        method: 'PUT',
+        body: JSON.stringify({ extracted: draftExtracted }),
+      });
       setResumes((prev) =>
         prev.map((r) =>
           r.id === activeResume.id
-            ? { ...r, extracted: res.extracted, updatedAt: res.updatedAt }
+            ? {
+                ...r,
+                extracted: res.extracted,
+                extractedInformation: res.extracted,
+                skills: res.skills ?? res.extracted.technicalSkills,
+                categorizedSkills: res.categorizedSkills ?? r.categorizedSkills,
+                careerRecommendations: res.careerRecommendations ?? r.careerRecommendations,
+                skillGaps: res.skillGaps ?? r.skillGaps,
+                updatedAt: res.updatedAt,
+              }
             : r
         )
       );
-      setSuccessMsg('Extracted resume details saved.');
+      setSuccessMsg('Extracted resume details and skill recommendations saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save edits.');
     } finally {
@@ -204,6 +237,24 @@ export function ResumeAnalyzerView() {
         </label>
       </div>
 
+      {uploading && (
+        <div
+          role="status"
+          className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 text-xs text-indigo-950"
+        >
+          <div className="flex items-center justify-between font-medium">
+            <span>{uploadStage || 'Processing resume...'}</span>
+            <span className="font-mono tabular-nums">{uploadProgress}%</span>
+          </div>
+          <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-indigo-100">
+            <div
+              className="h-full bg-indigo-700 transition-all duration-150"
+              style={{ width: `${uploadProgress}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {error && (
         <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3.5 text-sm text-red-800">
           {error}
@@ -265,6 +316,7 @@ export function ResumeAnalyzerView() {
             <div className="space-y-6">
               <AnalysisModeNotice
                 meta={activeResume.analysisMeta || activeResume.evaluation.analysisMeta}
+                isResume
               />
 
               {/* Disclaimer */}
@@ -388,6 +440,138 @@ export function ResumeAnalyzerView() {
                   </ul>
                 </div>
               </div>
+
+              {/* Technical Skill Categories & Skill Gap Priorities */}
+              {(activeResume.categorizedSkills || activeResume.skillGaps) && (
+                <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+                  {activeResume.categorizedSkills && (
+                    <div className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-6 space-y-4">
+                      <div>
+                        <h2 className="text-base font-semibold text-slate-950">
+                          Identified Technical Skills by Category
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          Grouped across languages, frameworks, databases, cloud, AI/ML, and tooling.
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
+                        {(
+                          [
+                            ['Programming Languages', activeResume.categorizedSkills.programmingLanguages],
+                            ['Frameworks & APIs', activeResume.categorizedSkills.frameworks],
+                            ['Databases', activeResume.categorizedSkills.databases],
+                            ['Cloud & Security', activeResume.categorizedSkills.cloudTechnologies],
+                            ['AI / ML & Data', activeResume.categorizedSkills.aiMlTechnologies],
+                            ['Development Tools', activeResume.categorizedSkills.developmentTools],
+                          ] as const
+                        ).map(([title, list]) => (
+                          <div key={title} className="border-t border-slate-100 pt-2.5">
+                            <div className="font-semibold text-slate-900">{title}</div>
+                            <p className="mt-1 text-slate-600">
+                              {list.length > 0 ? list.join(' · ') : 'None detected'}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeResume.skillGaps && (
+                    <div className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-6 space-y-4">
+                      <div className="flex items-start justify-between gap-4">
+                        <div>
+                          <h2 className="text-base font-semibold text-slate-950">
+                            Missing Skills &amp; Suggested Next Steps
+                          </h2>
+                          <p className="text-xs text-slate-500">
+                            Evaluated against {activeResume.skillGaps.targetRole} expectations
+                          </p>
+                        </div>
+                        <span className="font-mono text-sm font-bold text-indigo-700 tabular-nums shrink-0">
+                          {activeResume.skillGaps.readinessScore}% readiness
+                        </span>
+                      </div>
+
+                      <div className="space-y-3 text-xs">
+                        <div className="border-t border-slate-100 pt-2.5">
+                          <div className="font-semibold text-red-800">
+                            Missing Skills ({activeResume.skillGaps.missingSkills.length})
+                          </div>
+                          <p className="mt-1 leading-relaxed text-slate-700">
+                            {activeResume.skillGaps.missingSkills.length > 0
+                              ? activeResume.skillGaps.missingSkills
+                                  .slice(0, 8)
+                                  .map((s) => `${s.skill} (${s.priority})`)
+                                  .join(' · ')
+                              : 'All core requirements matched.'}
+                          </p>
+                        </div>
+
+                        {activeResume.skillGaps.improvingSkills.length > 0 && (
+                          <div className="border-t border-slate-100 pt-2.5">
+                            <div className="font-semibold text-amber-800">
+                              Needs Deeper Project Evidence ({activeResume.skillGaps.improvingSkills.length})
+                            </div>
+                            <p className="mt-1 leading-relaxed text-slate-700">
+                              {activeResume.skillGaps.improvingSkills.map((s) => s.skill).join(' · ')}
+                            </p>
+                          </div>
+                        )}
+
+                        <div className="border-t border-slate-100 pt-2.5">
+                          <div className="font-semibold text-slate-900">Suggested Next Steps</div>
+                          <ul className="mt-1.5 space-y-1 text-slate-700">
+                            {activeResume.skillGaps.nextSteps.slice(0, 4).map((step, i) => (
+                              <li key={i}>• {step}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Recommended Career Paths */}
+              {activeResume.careerRecommendations && activeResume.careerRecommendations.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-950">
+                      Recommended Career Paths
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Roles ranked by transparent overlap with your extracted skills and projects.
+                    </p>
+                  </div>
+                  <div className="divide-y divide-slate-100">
+                    {activeResume.careerRecommendations.slice(0, 4).map((rec) => (
+                      <div key={rec.roleName} className="py-3.5 first:pt-0 last:pb-0">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-slate-950">{rec.roleName}</span>
+                          <span className="font-mono text-xs font-semibold text-indigo-700 tabular-nums">
+                            {rec.fitScore}% fit
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-600">{rec.whySuitable}</p>
+                        <div className="mt-2 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+                          <div>
+                            <span className="font-medium text-emerald-800">Matching: </span>
+                            <span className="text-slate-600">
+                              {rec.matchingSkills.join(', ') || 'Foundational overlap'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="font-medium text-amber-800">To build: </span>
+                            <span className="text-slate-600">
+                              {rec.missingSkills.slice(0, 5).join(', ') || 'Core criteria met'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Editable Extracted Resume Information */}
               <div className="rounded-xl border border-slate-200 bg-white p-6">
@@ -592,13 +776,17 @@ export function ResumeAnalyzerView() {
                               className="rounded border border-slate-300 px-2.5 py-1.5 text-xs"
                             />
                             <input
-                              value={edu.endDate}
+                              value={edu.graduationYear || edu.endDate}
                               onChange={(e) => {
                                 const next = [...draftExtracted.education];
-                                next[idx] = { ...edu, endDate: e.target.value };
+                                next[idx] = {
+                                  ...edu,
+                                  endDate: e.target.value,
+                                  graduationYear: e.target.value,
+                                };
                                 setDraftExtracted({ ...draftExtracted, education: next });
                               }}
-                              placeholder="Year / End Date"
+                              placeholder="Graduation Year / End Date"
                               className="rounded border border-slate-300 px-2.5 py-1.5 text-xs"
                             />
                           </div>

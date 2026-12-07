@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type {
   AnalysisMeta,
   CareerRoleRecommendation,
+  CategorizedSkills,
   CategoryScore,
   ExtractedResumeData,
   InterviewQuestion,
@@ -11,6 +12,7 @@ import type {
   ResumeEvaluation,
   ResumeExperienceItem,
   ResumeProjectItem,
+  ResumeSkillGapSummary,
   SkillGapAnalysis,
   SkillGapItem,
   UserProfile,
@@ -95,6 +97,8 @@ export const TECHNICAL_SKILLS_DICTIONARY: SkillEntry[] = [
   { canonical: 'Excel', aliases: ['excel', 'pivot tables'], category: 'data_ai' },
   { canonical: 'Apache Spark', aliases: ['spark', 'pyspark', 'apache spark'], category: 'data_ai' },
   { canonical: 'MLOps', aliases: ['mlops', 'mlflow', 'model deployment'], category: 'data_ai' },
+  { canonical: 'Jupyter', aliases: ['jupyter', 'jupyter notebook'], category: 'data_ai' },
+  { canonical: 'Matplotlib', aliases: ['matplotlib', 'seaborn'], category: 'data_ai' },
 
   // Cloud & DevOps
   { canonical: 'AWS', aliases: ['aws', 'amazon web services', 'ec2', 's3', 'lambda'], category: 'cloud_devops' },
@@ -117,6 +121,8 @@ export const TECHNICAL_SKILLS_DICTIONARY: SkillEntry[] = [
 
   // Engineering & Tooling
   { canonical: 'Git', aliases: ['git', 'github', 'gitlab'], category: 'tooling' },
+  { canonical: 'Postman', aliases: ['postman'], category: 'tooling' },
+  { canonical: 'VS Code', aliases: ['vs code', 'vscode', 'visual studio code'], category: 'tooling' },
   { canonical: 'Unit Testing', aliases: ['jest', 'pytest', 'junit', 'vitest', 'unit testing'], category: 'tooling' },
   { canonical: 'Data Structures & Algorithms', aliases: ['data structures', 'algorithms', 'dsa'], category: 'tooling' },
   { canonical: 'System Design', aliases: ['system design', 'distributed systems', 'caching'], category: 'tooling' },
@@ -166,6 +172,49 @@ export function extractSkillsFromText(text: string): {
   );
 
   return { technicalSkills, softSkills };
+}
+
+export function categorizeTechnicalSkills(skills: string[]): CategorizedSkills {
+  const result: CategorizedSkills = {
+    programmingLanguages: [],
+    frameworks: [],
+    databases: [],
+    cloudTechnologies: [],
+    aiMlTechnologies: [],
+    developmentTools: [],
+  };
+
+  const seen = new Set<string>();
+  for (const rawSkill of skills) {
+    const skill = rawSkill.trim();
+    if (!skill) continue;
+    const lower = skill.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+
+    const entry = TECHNICAL_SKILLS_DICTIONARY.find(
+      (e) =>
+        e.canonical.toLowerCase() === lower ||
+        e.aliases.some((a) => a.toLowerCase() === lower)
+    );
+
+    const category = entry?.category;
+    if (category === 'language') {
+      result.programmingLanguages.push(skill);
+    } else if (category === 'frontend' || category === 'backend') {
+      result.frameworks.push(skill);
+    } else if (category === 'database') {
+      result.databases.push(skill);
+    } else if (category === 'cloud_devops' || category === 'security') {
+      result.cloudTechnologies.push(skill);
+    } else if (category === 'data_ai') {
+      result.aiMlTechnologies.push(skill);
+    } else {
+      result.developmentTools.push(skill);
+    }
+  }
+
+  return result;
 }
 
 // ============================================================================
@@ -554,6 +603,7 @@ function parseEducationLines(lines: string[]): ResumeEducationItem[] {
           fieldOfStudy: '',
           startDate: yearMatch?.[1] || '',
           endDate: yearMatch?.[2] || yearMatch?.[1] || '',
+          graduationYear: yearMatch?.[2] || yearMatch?.[1] || '',
           gpaOrScore: gpaMatch?.[0] || '',
         };
       } else {
@@ -562,12 +612,18 @@ function parseEducationLines(lines: string[]): ResumeEducationItem[] {
         const gpaMatch = line.match(gpaRegex);
         if (gpaMatch && !current.gpaOrScore) current.gpaOrScore = gpaMatch[0];
         const yearMatch = line.match(yearRegex);
-        if (yearMatch && !current.endDate) current.endDate = yearMatch[2] || yearMatch[1] || '';
+        if (yearMatch && !current.endDate) {
+          current.endDate = yearMatch[2] || yearMatch[1] || '';
+          current.graduationYear = current.endDate;
+        }
       }
     } else if (current) {
       const gpaMatch = line.match(gpaRegex);
       if (gpaMatch) current.gpaOrScore = gpaMatch[0];
-      if (!current.degree && hasYear) current.endDate = line;
+      if (!current.degree && hasYear) {
+        current.endDate = line;
+        current.graduationYear = line;
+      }
     }
   }
   if (current) items.push(current);
@@ -1075,6 +1131,47 @@ export function analyzeSkillGapRuleBased(
       engineLabel: 'Rule-Based Requirements Comparison (Gemini AI Unavailable)',
       aiErrorReason,
     },
+  };
+}
+
+export function buildResumeSkillGapSummary(
+  profile: UserProfile | null,
+  resume: ExtractedResumeData | null,
+  targetRole: string,
+  gapInput?: Omit<SkillGapAnalysis, 'updatedAt'>,
+  careerRecommendations?: CareerRoleRecommendation[]
+): ResumeSkillGapSummary {
+  const gap = gapInput || analyzeSkillGapRuleBased(profile, resume, targetRole);
+  const topCareer = careerRecommendations?.[0];
+
+  const highMissing = gap.missingSkills
+    .filter((s) => s.priority === 'High')
+    .map((s) => `${s.skill} (High priority core requirement)`);
+  const medMissing = gap.missingSkills
+    .filter((s) => s.priority !== 'High')
+    .map((s) => `${s.skill} (${s.priority} priority)`);
+  const improvingPriorities = gap.improvingSkills
+    .slice(0, 3)
+    .map((s) => `Build a measurable project using ${s.skill}`);
+
+  const learningPriorities = [...highMissing, ...improvingPriorities, ...medMissing].slice(0, 6);
+
+  const nextSteps = Array.from(
+    new Set([
+      ...(topCareer?.nextSteps || []),
+      ...gap.missingSkills.slice(0, 2).map((s) => `Learn ${s.skill} fundamentals and apply it in a mini-project for ${gap.targetRole}.`),
+      ...gap.improvingSkills.slice(0, 2).map((s) => `Add project impact bullets evidencing your work with ${s.skill}.`),
+    ])
+  ).slice(0, 6);
+
+  return {
+    targetRole: gap.targetRole,
+    readinessScore: gap.readinessScore,
+    existingSkills: gap.strongSkills,
+    improvingSkills: gap.improvingSkills,
+    missingSkills: gap.missingSkills,
+    learningPriorities,
+    nextSteps,
   };
 }
 

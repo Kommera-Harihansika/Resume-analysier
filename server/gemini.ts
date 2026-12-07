@@ -11,17 +11,21 @@ import type {
   UserProfile,
 } from '../shared/types.ts';
 
-const MODEL = 'gemini-4-hydrogen';
+export const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
+const GEMINI_TIMEOUT_MS = Math.max(5000, Number(process.env.GEMINI_TIMEOUT_MS) || 25000);
+
+export function isGeminiConfigured(): boolean {
+  const apiKey = process.env.GEMINI_API_KEY;
+  return Boolean(apiKey && apiKey.trim() && apiKey !== 'MY_GEMINI_API_KEY');
+}
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Please add it in Settings > Secrets.'
-    );
+  if (!apiKey || !apiKey.trim() || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
   return new GoogleGenAI({
-    apiKey,
+    apiKey: apiKey.trim(),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -30,76 +34,156 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+function extractStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const anyErr = err as { status?: unknown; code?: unknown; response?: { status?: unknown } };
+  if (typeof anyErr.status === 'number') return anyErr.status;
+  if (typeof anyErr.code === 'number') return anyErr.code;
+  if (typeof anyErr.response?.status === 'number') return anyErr.response.status;
+  return undefined;
+}
+
 export function classifyGeminiError(err: unknown): {
   code: string;
+  status?: number;
   friendlyMessage: string;
 } {
   const rawMsg = err instanceof Error ? err.message : String(err);
-  const status = typeof (err as { status?: number })?.status === 'number'
-    ? (err as { status: number }).status
-    : undefined;
+  const upperMsg = rawMsg.toUpperCase();
+  const status = extractStatus(err);
 
   if (
     status === 403 ||
-    rawMsg.includes('PERMISSION_DENIED') ||
-    rawMsg.includes('ACCESS_TOKEN_SCOPE_INSUFFICIENT') ||
-    rawMsg.includes('403')
+    upperMsg.includes('PERMISSION_DENIED') ||
+    upperMsg.includes('ACCESS_TOKEN_SCOPE_INSUFFICIENT') ||
+    upperMsg.includes('FREE TIER') ||
+    /\b403\b/.test(rawMsg)
   ) {
     return {
       code: 'PERMISSION_DENIED',
+      status: 403,
       friendlyMessage:
-        'AI-powered analysis is temporarily unavailable (Gemini API returned 403 Permission Denied). Please check your API key permissions or billing tier in Settings > Secrets. Using local rule-based analysis instead.',
+        'Your resume was analyzed using our rule-based engine because AI analysis is temporarily unavailable (Gemini API returned 403 Permission Denied / tier unavailable).',
     };
   }
 
   if (
     status === 400 ||
-    rawMsg.includes('API_KEY_INVALID') ||
+    status === 401 ||
+    upperMsg.includes('API_KEY_INVALID') ||
+    upperMsg.includes('UNAUTHENTICATED') ||
     rawMsg.includes('not configured')
   ) {
     return {
       code: 'API_KEY_INVALID',
+      status: status || 400,
       friendlyMessage:
-        'AI-powered analysis is unavailable because the Gemini API key is missing or invalid in Settings > Secrets. Using local rule-based analysis instead.',
+        'Your resume was analyzed using our rule-based engine because AI analysis is unavailable (Gemini API key missing or invalid in Settings > Secrets).',
     };
   }
 
-  if (status === 429 || rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('429')) {
+  if (status === 404 || upperMsg.includes('NOT_FOUND')) {
+    return {
+      code: 'MODEL_NOT_FOUND',
+      status: 404,
+      friendlyMessage:
+        'Your resume was analyzed using our rule-based engine because the configured AI model was unavailable.',
+    };
+  }
+
+  if (status === 429 || upperMsg.includes('RESOURCE_EXHAUSTED') || /\b429\b/.test(rawMsg)) {
     return {
       code: 'RESOURCE_EXHAUSTED',
+      status: 429,
       friendlyMessage:
-        'AI-powered analysis reached its temporary API quota (429). Using local rule-based analysis instead.',
+        'Your resume was analyzed using our rule-based engine because AI analysis reached its rate limit (429).',
+    };
+  }
+
+  if (
+    upperMsg.includes('TIMEOUT') ||
+    upperMsg.includes('TIMED OUT') ||
+    upperMsg.includes('ETIMEDOUT') ||
+    upperMsg.includes('ABORT')
+  ) {
+    return {
+      code: 'NETWORK_TIMEOUT',
+      status: 504,
+      friendlyMessage:
+        'Your resume was analyzed using our rule-based engine because the AI service request timed out.',
+    };
+  }
+
+  if (status === 500 || status === 503 || /\b(500|503)\b/.test(rawMsg) || upperMsg.includes('UNAVAILABLE')) {
+    return {
+      code: status === 500 ? 'SERVER_ERROR' : 'SERVICE_UNAVAILABLE',
+      status: status || 503,
+      friendlyMessage:
+        'Your resume was analyzed using our rule-based engine because the upstream AI service returned a temporary server error.',
     };
   }
 
   return {
     code: 'AI_UNAVAILABLE',
+    status,
     friendlyMessage:
-      'AI-powered analysis is temporarily unavailable due to an upstream service error. Using local rule-based analysis instead.',
+      'Your resume was analyzed using our rule-based engine because AI analysis is temporarily unavailable.',
   };
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+async function withTimeout<T>(promise: Promise<T>, timeoutMs = GEMINI_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`GEMINI_REQUEST_TIMEOUT after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return await fn();
+      return await withTimeout(fn());
     } catch (err) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      // Do not retry non-transient auth/permission errors like 403 or 400
-      if (msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('400')) {
+      const classified = classifyGeminiError(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+
+      // Never retry permanent auth, billing, tier, missing-key, or invalid-model errors
+      if (
+        classified.code === 'PERMISSION_DENIED' ||
+        classified.code === 'API_KEY_INVALID' ||
+        classified.code === 'MODEL_NOT_FOUND'
+      ) {
         throw err;
       }
+
+      // Also avoid retrying quota/billing 429s that state limit 0 or free-tier restriction
+      const isPermanentQuota =
+        classified.code === 'RESOURCE_EXHAUSTED' &&
+        /billing|free tier|quota.*0/i.test(rawMsg);
+      if (isPermanentQuota) {
+        throw err;
+      }
+
       const isTransient =
-        msg.includes('429') ||
-        msg.includes('503') ||
-        msg.includes('RESOURCE_EXHAUSTED') ||
-        msg.includes('UNAVAILABLE');
+        classified.code === 'SERVER_ERROR' ||
+        classified.code === 'SERVICE_UNAVAILABLE' ||
+        classified.code === 'RESOURCE_EXHAUSTED' ||
+        classified.code === 'NETWORK_TIMEOUT';
+
       if (!isTransient || attempt === maxRetries) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt)));
+      await new Promise((r) => setTimeout(r, 700 * Math.pow(2, attempt)));
     }
   }
   throw lastError;
@@ -114,6 +198,14 @@ function safeJsonParse<T>(raw: string | undefined, fallbackMsg: string): T {
   } catch {
     throw new Error(`${fallbackMsg}: invalid JSON structure returned by AI model.`);
   }
+}
+
+function asStringArray(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .filter((item): item is string => typeof item === 'string')
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 export async function analyzeResumeWithGemini(
@@ -149,7 +241,7 @@ ${extractedText.slice(0, 28000)}
 
   const response = await withRetry(() =>
     ai.models.generateContent({
-      model: MODEL,
+      model: GEMINI_MODEL,
       contents: { parts },
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -263,57 +355,108 @@ ${extractedText.slice(0, 28000)}
   );
 
   const parsed = safeJsonParse<{
-    extracted: ExtractedResumeData;
-    evaluation: Omit<ResumeEvaluation, 'disclaimer'> & {
-      categories: Array<{ key: string; label: string; score: number; rationale: string }>;
+    extracted?: Partial<ExtractedResumeData>;
+    evaluation?: Partial<Omit<ResumeEvaluation, 'disclaimer'>> & {
+      categories?: Array<{ key?: string; label?: string; score?: number; rationale?: string }>;
     };
   }>(response.text, 'Resume analysis failed');
 
-  const normalizedCategories = (parsed.evaluation?.categories || []).slice(0, 8).map((c) => ({
-    key: c.key || 'category',
-    label: c.label || 'Category',
-    score: Math.max(0, Math.min(100, Math.round(c.score || 0))),
-    maxScore: 100,
-    rationale: c.rationale || '',
-  }));
+  if (!parsed || typeof parsed !== 'object' || !parsed.extracted || !parsed.evaluation) {
+    throw new Error('Resume analysis validation failed: missing extracted or evaluation blocks.');
+  }
+
+  const normalizedCategories = Array.isArray(parsed.evaluation.categories)
+    ? parsed.evaluation.categories.slice(0, 8).map((c, idx) => ({
+        key: typeof c?.key === 'string' && c.key ? c.key : `category_${idx + 1}`,
+        label: typeof c?.label === 'string' && c.label ? c.label : `Category ${idx + 1}`,
+        score: Math.max(0, Math.min(100, Math.round(Number(c?.score) || 0))),
+        maxScore: 100,
+        rationale: typeof c?.rationale === 'string' ? c.rationale : '',
+      }))
+    : [];
+
+  if (normalizedCategories.length === 0 && typeof parsed.evaluation.overallScore !== 'number') {
+    throw new Error('Resume analysis validation failed: missing quality score breakdown.');
+  }
 
   const computedOverall =
     normalizedCategories.length > 0
       ? Math.round(
           normalizedCategories.reduce((sum, c) => sum + c.score, 0) / normalizedCategories.length
         )
-      : Math.max(0, Math.min(100, Math.round(parsed.evaluation?.overallScore || 0)));
+      : Math.max(0, Math.min(100, Math.round(Number(parsed.evaluation.overallScore) || 0)));
+
+  const normalizedEducation = Array.isArray(parsed.extracted.education)
+    ? parsed.extracted.education.map((edu) => ({
+        institution: typeof edu?.institution === 'string' ? edu.institution : '',
+        degree: typeof edu?.degree === 'string' ? edu.degree : '',
+        fieldOfStudy: typeof edu?.fieldOfStudy === 'string' ? edu.fieldOfStudy : '',
+        startDate: typeof edu?.startDate === 'string' ? edu.startDate : '',
+        endDate: typeof edu?.endDate === 'string' ? edu.endDate : '',
+        graduationYear: typeof edu?.endDate === 'string' ? edu.endDate : '',
+        gpaOrScore: typeof edu?.gpaOrScore === 'string' ? edu.gpaOrScore : '',
+      }))
+    : [];
 
   return {
     extracted: {
       personalContact: {
-        fullName: parsed.extracted?.personalContact?.fullName || '',
-        email: parsed.extracted?.personalContact?.email || '',
-        phone: parsed.extracted?.personalContact?.phone || '',
-        location: parsed.extracted?.personalContact?.location || '',
-        linkedin: parsed.extracted?.personalContact?.linkedin || '',
-        github: parsed.extracted?.personalContact?.github || '',
-        portfolio: parsed.extracted?.personalContact?.portfolio || '',
+        fullName: typeof parsed.extracted.personalContact?.fullName === 'string' ? parsed.extracted.personalContact.fullName : '',
+        email: typeof parsed.extracted.personalContact?.email === 'string' ? parsed.extracted.personalContact.email : '',
+        phone: typeof parsed.extracted.personalContact?.phone === 'string' ? parsed.extracted.personalContact.phone : '',
+        location: typeof parsed.extracted.personalContact?.location === 'string' ? parsed.extracted.personalContact.location : '',
+        linkedin: typeof parsed.extracted.personalContact?.linkedin === 'string' ? parsed.extracted.personalContact.linkedin : '',
+        github: typeof parsed.extracted.personalContact?.github === 'string' ? parsed.extracted.personalContact.github : '',
+        portfolio: typeof parsed.extracted.personalContact?.portfolio === 'string' ? parsed.extracted.personalContact.portfolio : '',
       },
-      professionalSummary: parsed.extracted?.professionalSummary || '',
-      education: parsed.extracted?.education || [],
-      technicalSkills: parsed.extracted?.technicalSkills || [],
-      softSkills: parsed.extracted?.softSkills || [],
-      workExperience: parsed.extracted?.workExperience || [],
-      internships: parsed.extracted?.internships || [],
-      projects: parsed.extracted?.projects || [],
-      certifications: parsed.extracted?.certifications || [],
-      achievements: parsed.extracted?.achievements || [],
+      professionalSummary:
+        typeof parsed.extracted.professionalSummary === 'string'
+          ? parsed.extracted.professionalSummary
+          : '',
+      education: normalizedEducation,
+      technicalSkills: asStringArray(parsed.extracted.technicalSkills),
+      softSkills: asStringArray(parsed.extracted.softSkills),
+      workExperience: Array.isArray(parsed.extracted.workExperience)
+        ? parsed.extracted.workExperience.map((w) => ({
+            title: typeof w?.title === 'string' ? w.title : '',
+            company: typeof w?.company === 'string' ? w.company : '',
+            location: typeof w?.location === 'string' ? w.location : '',
+            startDate: typeof w?.startDate === 'string' ? w.startDate : '',
+            endDate: typeof w?.endDate === 'string' ? w.endDate : '',
+            highlights: asStringArray(w?.highlights),
+          }))
+        : [],
+      internships: Array.isArray(parsed.extracted.internships)
+        ? parsed.extracted.internships.map((w) => ({
+            title: typeof w?.title === 'string' ? w.title : '',
+            company: typeof w?.company === 'string' ? w.company : '',
+            location: typeof w?.location === 'string' ? w.location : '',
+            startDate: typeof w?.startDate === 'string' ? w.startDate : '',
+            endDate: typeof w?.endDate === 'string' ? w.endDate : '',
+            highlights: asStringArray(w?.highlights),
+          }))
+        : [],
+      projects: Array.isArray(parsed.extracted.projects)
+        ? parsed.extracted.projects.map((p) => ({
+            name: typeof p?.name === 'string' ? p.name : '',
+            role: typeof p?.role === 'string' ? p.role : '',
+            technologies: asStringArray(p?.technologies),
+            description: typeof p?.description === 'string' ? p.description : '',
+            impact: typeof p?.impact === 'string' ? p.impact : '',
+          }))
+        : [],
+      certifications: asStringArray(parsed.extracted.certifications),
+      achievements: asStringArray(parsed.extracted.achievements),
     },
     evaluation: {
       overallScore: computedOverall,
       disclaimer:
         'This is an estimated resume quality assessment based on structure, clarity, and completeness—not an actual employer ATS verdict or a guarantee of interview selection.',
       categories: normalizedCategories,
-      strengths: parsed.evaluation?.strengths || [],
-      weaknesses: parsed.evaluation?.weaknesses || [],
-      missingInformation: parsed.evaluation?.missingInformation || [],
-      suggestions: parsed.evaluation?.suggestions || [],
+      strengths: asStringArray(parsed.evaluation.strengths),
+      weaknesses: asStringArray(parsed.evaluation.weaknesses),
+      missingInformation: asStringArray(parsed.evaluation.missingInformation),
+      suggestions: asStringArray(parsed.evaluation.suggestions),
       analysisMeta: {
         engine: 'gemini-ai',
         engineLabel: 'Gemini AI Analysis',
@@ -351,7 +494,7 @@ And calculate matchPercentage honestly from these weights.`;
 
   const response = await withRetry(() =>
     ai.models.generateContent({
-      model: MODEL,
+      model: GEMINI_MODEL,
       contents: prompt,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -441,7 +584,7 @@ ${JSON.stringify(
 
   const response = await withRetry(() =>
     ai.models.generateContent({
-      model: MODEL,
+      model: GEMINI_MODEL,
       contents: prompt,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -532,7 +675,7 @@ ${JSON.stringify(
 
   const response = await withRetry(() =>
     ai.models.generateContent({
-      model: MODEL,
+      model: GEMINI_MODEL,
       contents: prompt,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -622,7 +765,7 @@ Current skills: ${[...(profile?.technicalSkills || []), ...(resume?.technicalSki
 
   const response = await withRetry(() =>
     ai.models.generateContent({
-      model: MODEL,
+      model: GEMINI_MODEL,
       contents: prompt,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -729,7 +872,7 @@ Candidate skills: ${[...(profile?.technicalSkills || []), ...(resume?.technicalS
 
   const response = await withRetry(() =>
     ai.models.generateContent({
-      model: MODEL,
+      model: GEMINI_MODEL,
       contents: prompt,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -786,7 +929,7 @@ Provide an honest score out of 100, concise constructive feedback, specific stre
 
   const response = await withRetry(() =>
     ai.models.generateContent({
-      model: MODEL,
+      model: GEMINI_MODEL,
       contents: prompt,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -847,7 +990,7 @@ ${contextSummary ? `\nUser Authorized Context:\n${contextSummary}` : '\nUser cho
   }));
 
   const chat = ai.chats.create({
-    model: MODEL,
+    model: GEMINI_MODEL,
     history: recentHistory,
     config: {
       systemInstruction,

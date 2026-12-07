@@ -1,10 +1,20 @@
 import { AlertCircle, CheckCircle2 } from 'lucide-react';
 import type { AnalysisMeta } from '../../shared/types';
 
-export function AnalysisModeNotice({ meta }: { meta?: AnalysisMeta | null }) {
+export function AnalysisModeNotice({
+  meta,
+  isResume = false,
+}: {
+  meta?: AnalysisMeta | null;
+  isResume?: boolean;
+}) {
   if (!meta) return null;
 
   if (meta.engine === 'rule-based-fallback') {
+    const primaryMsg = isResume
+      ? 'Your resume was analyzed using our rule-based engine because AI analysis is temporarily unavailable.'
+      : 'This analysis was generated using our rule-based engine because AI analysis is temporarily unavailable.';
+
     return (
       <div
         role="status"
@@ -13,12 +23,12 @@ export function AnalysisModeNotice({ meta }: { meta?: AnalysisMeta | null }) {
         <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
         <div className="space-y-1">
           <div className="font-semibold">
-            {meta.engineLabel} — Not Gemini AI Output
+            Analysis Mode: Rule-Based Engine (Not Gemini AI Output)
           </div>
-          <p className="leading-relaxed text-amber-900">
-            {meta.aiErrorReason ||
-              'AI-powered analysis is temporarily unavailable. Results below were computed locally using deterministic PDF/DOCX parsing, our technical skills dictionary, and rule-based scoring.'}
-          </p>
+          <p className="font-medium leading-relaxed text-amber-950">{primaryMsg}</p>
+          {meta.aiErrorReason && meta.aiErrorReason !== primaryMsg && (
+            <p className="leading-relaxed text-amber-900">{meta.aiErrorReason}</p>
+          )}
         </div>
       </div>
     );
@@ -27,7 +37,7 @@ export function AnalysisModeNotice({ meta }: { meta?: AnalysisMeta | null }) {
   return (
     <div className="flex items-center gap-2 text-xs font-medium text-slate-600">
       <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
-      <span>Analysis Engine: {meta.engineLabel}</span>
+      <span>Analysis Mode: Gemini AI</span>
     </div>
   );
 }
